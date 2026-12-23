@@ -167,12 +167,17 @@ pub async fn run_reconcile(state: &AppState) -> ReconcileSummary {
 
 /// Re-read the published host port of every running container app and correct `states` where it moved.
 ///
-/// A container keeps its ephemeral host port only while it keeps running: after a VM reboot, a Docker restart or a
-/// `docker stop` + `docker start` the runtime publishes the container port on a NEW host port, while slip's state (and
-/// so every Caddy route it renders) still names the old one, which is a 502 until the next deploy. Only apps whose
-/// container port is known from the server config are checked (an app whose port comes from the image's repo config
-/// is skipped: its container port is not available here). A runtime error leaves that app's state as it is.
-/// Returns the names of the apps whose port was updated (`current_port` and every route that used the old port).
+/// A container keeps its ephemeral host port only while it keeps running.
+/// After a VM reboot, a Docker restart or a `docker stop` and `docker start`, the runtime publishes the container
+/// port on a new host port. Slip's state, and so every Caddy route it renders, still names the old one. That is a 502
+/// until the next deploy.
+///
+/// Only apps whose container port is known from the server config are checked. An app whose port comes from the
+/// image's repo config is skipped, because that container port is not available here. A runtime error leaves that
+/// app's state as it is.
+///
+/// Returns the names of the apps whose port was updated. That covers `current_port` and every route that used the
+/// old port.
 pub async fn refresh_host_ports(
     runtime: &dyn RuntimeBackend,
     apps: &HashMap<String, AppConfig>,
