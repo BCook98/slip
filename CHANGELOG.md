@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Server `[[volumes]]` are mounted for an app whose image has no `/slip/slip.toml`.** The container deploy paths (blue-green and recreate) took their bind mounts from the merged repo+server config only, which does not exist without a repo config, so a server-only app started with no mounts at all (the pre_swap hook already had the fallback). All three sites now use one helper that falls back to the server app config's volumes.
+
 ## [0.2.0] - 2026-12-07
 
 Slip can now run managed PostgreSQL 18.4 and provision isolated databases
