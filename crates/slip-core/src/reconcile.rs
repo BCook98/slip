@@ -31,8 +31,9 @@ use crate::api::AppState;
 use crate::caddy::{CaddyClient, Route};
 use crate::config::AppConfig;
 use crate::config::{CaddyTlsConfig, ServerDeployConfig, ServerPreviewConfig, TlsStrategy};
-use crate::deploy::{AppRuntimeState, AppStatus};
+use crate::deploy::{AppRuntimeState, AppStatus, resolve_container_port};
 use crate::doctor::CommandRunner;
+use crate::runtime::RuntimeBackend;
 
 /// Per-tick summary reported by [`reconcile_tick`] / [`reconcile_app_routes`].
 #[derive(Debug, Default)]
@@ -159,8 +160,88 @@ pub async fn reconcile_loop(
 /// re-applies infrastructure idempotently (bootstrap, deploy-webhook, TLS),
 /// then re-applies each app route with retry + collect-and-continue.
 pub async fn run_reconcile(state: &AppState) -> ReconcileSummary {
+    refresh_state_host_ports(state).await;
     let ctx = ReconcileContext::from_state(state).await;
     reconcile_tick(&ctx, &default_backoff()).await
+}
+
+/// Re-read the published host port of every running container app and correct `states` where it moved.
+///
+/// A container keeps its ephemeral host port only while it keeps running: after a VM reboot, a Docker restart or a
+/// `docker stop` + `docker start` the runtime publishes the container port on a NEW host port, while slip's state (and
+/// so every Caddy route it renders) still names the old one, which is a 502 until the next deploy. Only apps whose
+/// container port is known from the server config are checked (an app whose port comes from the image's repo config
+/// is skipped: its container port is not available here). A runtime error leaves that app's state as it is.
+/// Returns the names of the apps whose port was updated (`current_port` and every route that used the old port).
+pub async fn refresh_host_ports(
+    runtime: &dyn RuntimeBackend,
+    apps: &HashMap<String, AppConfig>,
+    states: &mut HashMap<String, AppRuntimeState>,
+) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (name, st) in states.iter_mut() {
+        if st.status != AppStatus::Running
+            || !matches!(st.kind.as_deref(), None | Some("container"))
+        {
+            continue;
+        }
+        let (Some(id), Some(old_port)) = (st.current_container_id.clone(), st.current_port) else {
+            continue;
+        };
+        let Some(config) = apps.get(name) else {
+            continue;
+        };
+        let container_port = resolve_container_port(config, &None, false);
+        if container_port == 0 {
+            continue;
+        }
+        let new_port = match runtime.inspect_container_port(&id, container_port).await {
+            Ok(port) => port,
+            Err(e) => {
+                tracing::warn!(app = %name, container_id = %id, error = %e, "could not re-read the container's host port; keeping the recorded one");
+                continue;
+            }
+        };
+        if new_port == old_port {
+            continue;
+        }
+        tracing::info!(app = %name, old_port = ?st.current_port, new_port, "refreshed container host port");
+        st.current_port = Some(new_port);
+        for route in st.current_routes.iter_mut().filter(|r| r.port == old_port) {
+            route.port = new_port;
+        }
+        changed.push(name.clone());
+    }
+    changed
+}
+
+/// One live pass of [`refresh_host_ports`]: snapshot the state, re-inspect without holding a lock, then write each
+/// corrected port back (only if the app is still running the same container, so a deploy that started meanwhile wins)
+/// and persist it.
+pub async fn refresh_state_host_ports(state: &AppState) {
+    let apps = state.apps.read().await.clone();
+    let mut snapshot = state.app_states.read().await.clone();
+    let changed = refresh_host_ports(state.runtime.as_ref(), &apps, &mut snapshot).await;
+    if changed.is_empty() {
+        return;
+    }
+    let state_dir = state.config.storage.path.join("state");
+    let mut live = state.app_states.write().await;
+    for name in changed {
+        let (Some(fresh), Some(current)) = (snapshot.get(&name), live.get_mut(&name)) else {
+            continue;
+        };
+        if current.status != AppStatus::Running
+            || current.current_container_id != fresh.current_container_id
+        {
+            continue;
+        }
+        current.current_port = fresh.current_port;
+        current.current_routes = fresh.current_routes.clone();
+        if let Err(e) = crate::state::save_app_state(&state_dir, &name, current) {
+            tracing::warn!(app = %name, error = %e, "could not persist the refreshed host port");
+        }
+    }
 }
 
 /// Returns `true` if slip needs its `:443` `slip` Caddy HTTP server block.

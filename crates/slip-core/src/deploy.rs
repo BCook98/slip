@@ -287,7 +287,7 @@ fn build_container_routes(
 
 /// Resolve the container port for single-container deploys (`merged.routes`,
 /// `[[routing.routes]]`, or flat `[routing] port`).
-fn resolve_container_port(
+pub(crate) fn resolve_container_port(
     effective_config: &AppConfig,
     merged: &Option<crate::merge::MergedConfig>,
     is_worker: bool,
@@ -5652,6 +5652,84 @@ container = "web"
         assert!(err.starts_with("[hook_secret_missing]"), "got: {err}");
         assert!(err.contains("slip secrets set testapp MIGRATION_DATABASE_URL=<value>"));
         assert!(!err.contains("app_pw"));
+    }
+
+    fn running_app_state(port: u16) -> AppRuntimeState {
+        AppRuntimeState {
+            status: AppStatus::Running,
+            current_container_id: Some("c1".to_string()),
+            current_port: Some(port),
+            current_routes: vec![RouteState {
+                hostname: String::new(),
+                listen: Some("127.0.0.1:14925".to_string()),
+                port,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A container that was restarted (VM reboot, Docker restart, stop + start) is published on a NEW ephemeral host port;
+    /// the recorded port and the routes rendered from it must follow, otherwise Caddy proxies to a dead port.
+    #[tokio::test]
+    async fn test_refresh_host_ports_follows_a_restarted_container() {
+        let mut app = test_app_config();
+        app.routing.port = Some(8080);
+        let apps = HashMap::from([("testapp".to_string(), app)]);
+
+        // changed: 32864 -> 32865 (state, every route that used the old port, and the Caddy routes derived from it)
+        let mut docker = MockDocker::new();
+        docker.restart_port = Some(32865);
+        let mut states = HashMap::from([("testapp".to_string(), running_app_state(32864))]);
+        let changed = crate::reconcile::refresh_host_ports(&docker, &apps, &mut states).await;
+        assert_eq!(changed, vec!["testapp".to_string()]);
+        assert_eq!(states["testapp"].current_port, Some(32865));
+        assert_eq!(states["testapp"].current_routes[0].port, 32865);
+        let routes = crate::reconcile::collect_running_app_routes(&states, &apps);
+        assert!(
+            routes.iter().all(|(_, _, r)| r.port == 32865),
+            "the rendered route must use the new port"
+        );
+
+        // unchanged: nothing is touched or reported
+        let mut docker = MockDocker::new();
+        docker.restart_port = Some(32864);
+        let mut states = HashMap::from([("testapp".to_string(), running_app_state(32864))]);
+        assert!(
+            crate::reconcile::refresh_host_ports(&docker, &apps, &mut states)
+                .await
+                .is_empty()
+        );
+        assert_eq!(states["testapp"].current_port, Some(32864));
+
+        // not running, pods and apps without a known container port are left alone
+        let mut docker = MockDocker::new();
+        docker.restart_port = Some(32865);
+        let mut stopped = running_app_state(32864);
+        stopped.status = AppStatus::Failed;
+        let mut pod = running_app_state(32864);
+        pod.kind = Some("pod".to_string());
+        let mut states = HashMap::from([("testapp".to_string(), stopped)]);
+        assert!(
+            crate::reconcile::refresh_host_ports(&docker, &apps, &mut states)
+                .await
+                .is_empty()
+        );
+        let mut states = HashMap::from([("testapp".to_string(), pod)]);
+        assert!(
+            crate::reconcile::refresh_host_ports(&docker, &apps, &mut states)
+                .await
+                .is_empty()
+        );
+        let mut no_port = test_app_config();
+        no_port.routing.port = None;
+        let apps_no_port = HashMap::from([("testapp".to_string(), no_port)]);
+        let mut states = HashMap::from([("testapp".to_string(), running_app_state(32864))]);
+        assert!(
+            crate::reconcile::refresh_host_ports(&docker, &apps_no_port, &mut states)
+                .await
+                .is_empty()
+        );
+        assert_eq!(states["testapp"].current_port, Some(32864));
     }
 
     /// The pre_swap hook container gets the same bind mounts as the app container: for an image

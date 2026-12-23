@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Routes follow a container whose published host port changed.** slip records the ephemeral host port a container was given and renders every Caddy route from it, but after a VM reboot, a Docker restart or a `docker stop` + `docker start` the runtime publishes the container port on a new host port, leaving the routes on the old one (502 until the next deploy). slipd now re-reads the port of every running container app at startup and on every reconcile tick, updates its state (and the persisted state file) and re-renders the routes when it moved.
 - **Server `[[volumes]]` are mounted for an app whose image has no `/slip/slip.toml`.** The container deploy paths (blue-green and recreate) took their bind mounts from the merged repo+server config only, which does not exist without a repo config, so a server-only app started with no mounts at all (the pre_swap hook already had the fallback). All three sites now use one helper that falls back to the server app config's volumes.
 
 ## [0.2.0] - 2026-12-07
