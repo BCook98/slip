@@ -5654,6 +5654,37 @@ container = "web"
         assert!(!err.contains("app_pw"));
     }
 
+    /// The pre_swap hook container gets the same bind mounts as the app container: for an image
+    /// WITHOUT a repo config these are the server app config's volumes (all three sites use
+    /// `deploy_volumes`).
+    #[tokio::test]
+    async fn test_pre_swap_hook_carries_the_server_volumes_without_a_repo_config() {
+        let mut app = test_app_config();
+        app.deploy.hooks = Some(crate::config::DeployHooksConfig {
+            pre_swap: Some(hook_cfg(&["true"], Duration::from_secs(120), &[])),
+        });
+        app.volumes = vec![deletion_record_volume()];
+        let harness = HookHarness::new(app, None);
+        let docker = MockDocker::with_no_repo_config();
+
+        let ctx = harness.run(&docker, test_deploy_ctx()).await;
+
+        assert_eq!(ctx.status, DeployStatus::Completed);
+        let specs = docker.recorded_oneshot_specs.lock().unwrap().clone();
+        assert_eq!(specs.len(), 1, "the hook ran once");
+        let hook_mounts: Vec<RecordedMount> = specs[0]
+            .volumes
+            .iter()
+            .map(|v| (v.host_path.clone(), v.mount_path.clone(), v.read_only))
+            .collect();
+        assert_eq!(hook_mounts, vec![deletion_record_mount()]);
+        assert_eq!(
+            docker.recorded_app_volumes.lock().unwrap().clone(),
+            vec![vec![deletion_record_mount()]],
+            "and so does the app container"
+        );
+    }
+
     #[tokio::test]
     async fn test_pre_swap_hook_blue_green_pass_fail_timeout_and_missing_secret() {
         let hook = hook_cfg(
