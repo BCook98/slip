@@ -287,7 +287,7 @@ fn build_container_routes(
 
 /// Resolve the container port for single-container deploys (`merged.routes`,
 /// `[[routing.routes]]`, or flat `[routing] port`).
-fn resolve_container_port(
+pub(crate) fn resolve_container_port(
     effective_config: &AppConfig,
     merged: &Option<crate::merge::MergedConfig>,
     is_worker: bool,
@@ -5652,6 +5652,181 @@ container = "web"
         assert!(err.starts_with("[hook_secret_missing]"), "got: {err}");
         assert!(err.contains("slip secrets set testapp MIGRATION_DATABASE_URL=<value>"));
         assert!(!err.contains("app_pw"));
+    }
+
+    fn running_app_state(port: u16) -> AppRuntimeState {
+        AppRuntimeState {
+            status: AppStatus::Running,
+            current_container_id: Some("c1".to_string()),
+            current_port: Some(port),
+            current_routes: vec![RouteState {
+                hostname: String::new(),
+                listen: Some("127.0.0.1:14925".to_string()),
+                port,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A container that was restarted (VM reboot, Docker restart, stop + start) is published on a NEW ephemeral host port;
+    /// the recorded port and the routes rendered from it must follow, otherwise Caddy proxies to a dead port.
+    #[tokio::test]
+    async fn test_refresh_host_ports_follows_a_restarted_container() {
+        let mut app = test_app_config();
+        app.routing.port = Some(8080);
+        let apps = HashMap::from([("testapp".to_string(), app)]);
+
+        // changed: 32864 -> 32865 (state, every route that used the old port, and the Caddy routes derived from it)
+        let mut docker = MockDocker::new();
+        docker.restart_port = Some(32865);
+        let mut states = HashMap::from([("testapp".to_string(), running_app_state(32864))]);
+        let changed = crate::reconcile::refresh_host_ports(&docker, &apps, &mut states).await;
+        assert_eq!(changed, vec!["testapp".to_string()]);
+        assert_eq!(states["testapp"].current_port, Some(32865));
+        assert_eq!(states["testapp"].current_routes[0].port, 32865);
+        let routes = crate::reconcile::collect_running_app_routes(&states, &apps);
+        assert!(
+            routes.iter().all(|(_, _, r)| r.port == 32865),
+            "the rendered route must use the new port"
+        );
+
+        // unchanged: nothing is touched or reported
+        let mut docker = MockDocker::new();
+        docker.restart_port = Some(32864);
+        let mut states = HashMap::from([("testapp".to_string(), running_app_state(32864))]);
+        assert!(
+            crate::reconcile::refresh_host_ports(&docker, &apps, &mut states)
+                .await
+                .is_empty()
+        );
+        assert_eq!(states["testapp"].current_port, Some(32864));
+
+        // not running, pods and apps without a known container port are left alone
+        let mut docker = MockDocker::new();
+        docker.restart_port = Some(32865);
+        let mut stopped = running_app_state(32864);
+        stopped.status = AppStatus::Failed;
+        let mut pod = running_app_state(32864);
+        pod.kind = Some("pod".to_string());
+        let mut states = HashMap::from([("testapp".to_string(), stopped)]);
+        assert!(
+            crate::reconcile::refresh_host_ports(&docker, &apps, &mut states)
+                .await
+                .is_empty()
+        );
+        let mut states = HashMap::from([("testapp".to_string(), pod)]);
+        assert!(
+            crate::reconcile::refresh_host_ports(&docker, &apps, &mut states)
+                .await
+                .is_empty()
+        );
+        let mut no_port = test_app_config();
+        no_port.routing.port = None;
+        let apps_no_port = HashMap::from([("testapp".to_string(), no_port)]);
+        let mut states = HashMap::from([("testapp".to_string(), running_app_state(32864))]);
+        assert!(
+            crate::reconcile::refresh_host_ports(&docker, &apps_no_port, &mut states)
+                .await
+                .is_empty()
+        );
+        assert_eq!(states["testapp"].current_port, Some(32864));
+    }
+
+    /// The write-back of a refreshed port must lose against a deploy that changed the container (or the status) between
+    /// the inspect and the write: nothing is written to the live state or to the state file.
+    #[test]
+    fn test_refreshed_ports_are_not_written_back_when_the_container_changed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut snapshot_state = running_app_state(32865);
+        snapshot_state.current_container_id = Some("c1".to_string());
+        let snapshot = HashMap::from([("testapp".to_string(), snapshot_state)]);
+        let changed = vec!["testapp".to_string()];
+
+        // a deploy replaced the container meanwhile
+        let mut other = running_app_state(41000);
+        other.current_container_id = Some("c2".to_string());
+        let mut live = HashMap::from([("testapp".to_string(), other)]);
+        assert!(
+            crate::reconcile::apply_refreshed_ports(&mut live, &snapshot, &changed, dir.path())
+                .is_empty()
+        );
+        assert_eq!(live["testapp"].current_port, Some(41000));
+        assert!(
+            !dir.path().join("testapp.json").exists(),
+            "nothing may be persisted"
+        );
+
+        // a deploy is in progress meanwhile
+        let mut deploying = running_app_state(32864);
+        deploying.status = AppStatus::Deploying;
+        let mut live = HashMap::from([("testapp".to_string(), deploying)]);
+        assert!(
+            crate::reconcile::apply_refreshed_ports(&mut live, &snapshot, &changed, dir.path())
+                .is_empty()
+        );
+        assert_eq!(live["testapp"].current_port, Some(32864));
+        assert!(!dir.path().join("testapp.json").exists());
+
+        // the same container, still running: written back and persisted
+        let mut same = running_app_state(32864);
+        same.current_container_id = Some("c1".to_string());
+        let mut live = HashMap::from([("testapp".to_string(), same)]);
+        assert_eq!(
+            crate::reconcile::apply_refreshed_ports(&mut live, &snapshot, &changed, dir.path()),
+            changed
+        );
+        assert_eq!(live["testapp"].current_port, Some(32865));
+        assert_eq!(live["testapp"].current_routes[0].port, 32865);
+        assert!(
+            std::fs::read_to_string(dir.path().join("testapp.json"))
+                .unwrap()
+                .contains("32865")
+        );
+    }
+
+    /// The live reconcile tick refreshes the published host port before it renders the routes (it is the only caller
+    /// besides startup): a restarted container's new port reaches the state and the state file.
+    #[tokio::test]
+    async fn test_reconcile_tick_refreshes_the_published_host_port() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = test_app_config();
+        app.routing.port = Some(8080);
+        let mut docker = MockDocker::new();
+        docker.restart_port = Some(32865);
+        let state = crate::api::AppState {
+            config: test_slip_config(tmp.path().to_path_buf()),
+            apps: Arc::new(RwLock::new(HashMap::from([("testapp".to_string(), app)]))),
+            config_dir: tmp.path().join("config"),
+            deploy_locks: DashMap::new(),
+            runtime: Arc::new(docker),
+            caddy: crate::caddy::CaddyClient::new("http://127.0.0.1:19999".to_string()),
+            health: crate::health::HealthChecker::new(),
+            app_states: RwLock::new(HashMap::from([(
+                "testapp".to_string(),
+                running_app_state(32864),
+            )])),
+            deploys: DashMap::new(),
+            db: crate::db::Db::open_in_memory().unwrap(),
+            started_at: chrono::Utc::now(),
+            preview_states: Arc::new(DashMap::new()),
+            preview_locks: DashMap::new(),
+            renew_locks: DashMap::new(),
+            secrets_store: crate::secrets::SecretsStore::new(tmp.path().join("secrets")).unwrap(),
+            services: None,
+        };
+
+        let _ = crate::reconcile::run_reconcile(&state).await;
+
+        assert_eq!(
+            state.app_states.read().await["testapp"].current_port,
+            Some(32865)
+        );
+        assert!(
+            std::fs::read_to_string(tmp.path().join("state").join("testapp.json"))
+                .unwrap()
+                .contains("32865"),
+            "the corrected port must be persisted"
+        );
     }
 
     /// The pre_swap hook container gets the same bind mounts as the app container: for an image

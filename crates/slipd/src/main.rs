@@ -301,7 +301,18 @@ async fn main() -> anyhow::Result<()> {
     // ── Load and reconcile persisted state ───────────────────────────────────
     let state_dir = slip_config.storage.path.join("state");
     let raw_states = load_app_states(&state_dir).unwrap_or_default();
-    let verified_states = verify_containers(runtime.as_ref(), raw_states).await;
+    let mut verified_states = verify_containers(runtime.as_ref(), raw_states).await;
+    // A container restarted while slipd was down (VM reboot, Docker restart) was given a new ephemeral host port.
+    for name in
+        slip_core::reconcile::refresh_host_ports(runtime.as_ref(), &apps, &mut verified_states)
+            .await
+    {
+        if let Some(st) = verified_states.get(&name)
+            && let Err(e) = slip_core::state::save_app_state(&state_dir, &name, st)
+        {
+            tracing::warn!(app = %name, error = %e, "could not persist the refreshed host port");
+        }
+    }
 
     // Reconcile app routes on startup using the new collect-and-continue
     // reconcile (per-route retry with backoff, structured app/route_id logging).
