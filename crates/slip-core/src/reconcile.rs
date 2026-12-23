@@ -215,20 +215,18 @@ pub async fn refresh_host_ports(
     changed
 }
 
-/// One live pass of [`refresh_host_ports`]: snapshot the state, re-inspect without holding a lock, then write each
-/// corrected port back (only if the app is still running the same container, so a deploy that started meanwhile wins)
-/// and persist it.
-pub async fn refresh_state_host_ports(state: &AppState) {
-    let apps = state.apps.read().await.clone();
-    let mut snapshot = state.app_states.read().await.clone();
-    let changed = refresh_host_ports(state.runtime.as_ref(), &apps, &mut snapshot).await;
-    if changed.is_empty() {
-        return;
-    }
-    let state_dir = state.config.storage.path.join("state");
-    let mut live = state.app_states.write().await;
+/// Write the corrected ports of `snapshot` back into the live state, but only for an app that is still running the same
+/// container it was inspected as (a deploy that started or finished meanwhile wins), and persist each one.
+/// Returns the apps that were written back.
+pub(crate) fn apply_refreshed_ports(
+    live: &mut HashMap<String, AppRuntimeState>,
+    snapshot: &HashMap<String, AppRuntimeState>,
+    changed: &[String],
+    state_dir: &std::path::Path,
+) -> Vec<String> {
+    let mut applied = Vec::new();
     for name in changed {
-        let (Some(fresh), Some(current)) = (snapshot.get(&name), live.get_mut(&name)) else {
+        let (Some(fresh), Some(current)) = (snapshot.get(name), live.get_mut(name)) else {
             continue;
         };
         if current.status != AppStatus::Running
@@ -238,10 +236,26 @@ pub async fn refresh_state_host_ports(state: &AppState) {
         }
         current.current_port = fresh.current_port;
         current.current_routes = fresh.current_routes.clone();
-        if let Err(e) = crate::state::save_app_state(&state_dir, &name, current) {
+        if let Err(e) = crate::state::save_app_state(state_dir, name, current) {
             tracing::warn!(app = %name, error = %e, "could not persist the refreshed host port");
         }
+        applied.push(name.clone());
     }
+    applied
+}
+
+/// One live pass of [`refresh_host_ports`]: snapshot the state, re-inspect without holding a lock, then write the
+/// corrected ports back with [`apply_refreshed_ports`]. Called at the start of every reconcile tick.
+pub async fn refresh_state_host_ports(state: &AppState) {
+    let apps = state.apps.read().await.clone();
+    let mut snapshot = state.app_states.read().await.clone();
+    let changed = refresh_host_ports(state.runtime.as_ref(), &apps, &mut snapshot).await;
+    if changed.is_empty() {
+        return;
+    }
+    let state_dir = state.config.storage.path.join("state");
+    let mut live = state.app_states.write().await;
+    apply_refreshed_ports(&mut live, &snapshot, &changed, &state_dir);
 }
 
 /// Returns `true` if slip needs its `:443` `slip` Caddy HTTP server block.
