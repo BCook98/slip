@@ -894,6 +894,31 @@ pub(crate) fn resolve_hook_env_vars(
     Ok(hook_env)
 }
 
+/// The bind mounts for an app's containers (and its pre_swap hook).
+///
+/// With a repo config in the image the merged volumes are used (the repo declares `mount_path`/`read_only`,
+/// the server config supplies `host_path`). An image WITHOUT `/slip/slip.toml` has no merged config
+/// ("using server config only"); the server app's own `[[volumes]]` are then the mounts. Before this
+/// helper the container paths took `merged...unwrap_or_default()` and silently dropped them (only the
+/// pre_swap hook had the fallback), so a server-only app started with no mounts at all.
+fn deploy_volumes(
+    merged: &Option<crate::merge::MergedConfig>,
+    effective_config: &AppConfig,
+) -> Vec<crate::merge::MergedVolume> {
+    match merged {
+        Some(m) => m.volumes.clone(),
+        None => effective_config
+            .volumes
+            .iter()
+            .map(|v| crate::merge::MergedVolume {
+                host_path: v.host_path.clone(),
+                mount_path: v.mount_path.clone(),
+                read_only: v.read_only,
+            })
+            .collect(),
+    }
+}
+
 /// Execute the configured `pre_swap` one-shot hook using the deployed image.
 ///
 /// Returns `true` if the hook exited with status 0, or `false` if it failed
@@ -930,20 +955,7 @@ async fn run_pre_swap_hook(
         "running pre_swap hook"
     );
 
-    let hook_volumes: Vec<crate::merge::MergedVolume> = merged
-        .as_ref()
-        .map(|m| m.volumes.clone())
-        .unwrap_or_else(|| {
-            effective_config
-                .volumes
-                .iter()
-                .map(|v| crate::merge::MergedVolume {
-                    host_path: v.host_path.clone(),
-                    mount_path: v.mount_path.clone(),
-                    read_only: v.read_only,
-                })
-                .collect()
-        });
+    let hook_volumes: Vec<crate::merge::MergedVolume> = deploy_volumes(merged, effective_config);
 
     let spec = OneShotSpec {
         app_name: app_name.to_string(),
@@ -1024,10 +1036,8 @@ async fn execute_blue_green_deploy_container(
 
     // ── CONTAINER DEPLOY FLOW ─────────────────────────────────────────
 
-    let container_volumes: Vec<crate::merge::MergedVolume> = merged
-        .as_ref()
-        .map(|m| m.volumes.clone())
-        .unwrap_or_default();
+    let container_volumes: Vec<crate::merge::MergedVolume> =
+        deploy_volumes(merged, effective_config);
 
     match runtime
         .create_and_start(ContainerStartOptions {
@@ -1706,10 +1716,8 @@ async fn execute_recreate_deploy_container(
     app_name: &str,
     is_worker: bool,
 ) {
-    let container_volumes: Vec<crate::merge::MergedVolume> = merged
-        .as_ref()
-        .map(|m| m.volumes.clone())
-        .unwrap_or_default();
+    let container_volumes: Vec<crate::merge::MergedVolume> =
+        deploy_volumes(merged, effective_config);
 
     // Read old container id, tag, and route count from app state (if any).
     let (old_container_id, old_tag, old_route_count) = {
@@ -2302,6 +2310,9 @@ mod tests {
     use crate::health::HealthCheck;
     use crate::runtime::{RegistryCredentials, RuntimeBackend};
 
+    /// `(host_path, mount_path, read_only)` of a bind mount handed to `create_and_start`.
+    type RecordedMount = (String, String, bool);
+
     // ── Mock: RuntimeBackend ──────────────────────────────────────────────────
 
     /// Configurable mock for `RuntimeBackend`.
@@ -2358,6 +2369,8 @@ mod tests {
         recorded_oneshot_specs: Arc<Mutex<Vec<OneShotSpec>>>,
         /// Captured env vars passed to `create_and_start`.
         recorded_app_env: Arc<Mutex<Vec<Vec<String>>>>,
+        /// Captured bind mounts `(host_path, mount_path, read_only)` passed to `create_and_start`.
+        recorded_app_volumes: Arc<Mutex<Vec<Vec<RecordedMount>>>>,
     }
 
     impl MockDocker {
@@ -2387,6 +2400,7 @@ mod tests {
                 hung_oneshot: false,
                 recorded_oneshot_specs: Arc::new(Mutex::new(Vec::new())),
                 recorded_app_env: Arc::new(Mutex::new(Vec::new())),
+                recorded_app_volumes: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
@@ -2558,6 +2572,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(opts.env_vars.to_vec());
+            self.recorded_app_volumes.lock().unwrap().push(
+                opts.volumes
+                    .iter()
+                    .map(|v| (v.host_path.clone(), v.mount_path.clone(), v.read_only))
+                    .collect(),
+            );
             let result = Ok((self.container_id.clone(), self.container_port));
             Box::pin(async move { result })
         }
@@ -3634,6 +3654,120 @@ memory = "256m"
         let recorded = deploys.get("testapp").unwrap();
         assert_eq!(recorded.status, DeployStatus::Completed);
         assert!(recorded.error.is_none());
+    }
+
+    fn deletion_record_volume() -> crate::config::VolumeConfig {
+        crate::config::VolumeConfig {
+            host_path: "/etc/host/completed-deletions.jsonl".to_string(),
+            mount_path: "/run/app/completed-deletions.jsonl".to_string(),
+            read_only: true,
+        }
+    }
+
+    fn deletion_record_mount() -> RecordedMount {
+        (
+            "/etc/host/completed-deletions.jsonl".to_string(),
+            "/run/app/completed-deletions.jsonl".to_string(),
+            true,
+        )
+    }
+
+    /// An image WITHOUT /slip/slip.toml (server config only): the server app's `[[volumes]]` must still
+    /// be mounted. Before this fix `container_volumes` came from the merged config only and the
+    /// container was created with no mounts. Both strategies.
+    #[tokio::test]
+    async fn test_server_only_app_mounts_its_server_volumes() {
+        for strategy in ["blue-green", "recreate"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = test_slip_config(tmp.path().to_path_buf());
+            let mut app_cfg = test_app_config();
+            app_cfg.deploy.strategy = strategy.to_string();
+            app_cfg.volumes = vec![deletion_record_volume()];
+            let mut apps = HashMap::new();
+            apps.insert("testapp".to_string(), app_cfg);
+            let apps: RwLock<HashMap<String, AppConfig>> = RwLock::new(apps);
+            let app_states: RwLock<HashMap<String, AppRuntimeState>> = RwLock::new(HashMap::new());
+            let deploys: DashMap<String, DeployContext> = DashMap::new();
+            let docker = MockDocker::with_no_repo_config();
+            let caddy = MockCaddy::success();
+            let health = MockHealth::passing();
+            let mut ctx = test_deploy_ctx();
+
+            execute_deploy_inner(
+                make_shared(&config, &apps, &app_states, &deploys),
+                &docker,
+                &caddy,
+                &health,
+                &mut ctx,
+            )
+            .await;
+
+            assert_eq!(
+                deploys.get("testapp").unwrap().status,
+                DeployStatus::Completed,
+                "{strategy}"
+            );
+            assert_eq!(
+                docker.recorded_app_volumes.lock().unwrap().clone(),
+                vec![vec![deletion_record_mount()]],
+                "{strategy}: the server volume reached create_and_start"
+            );
+        }
+    }
+
+    /// With a repo config the merged volumes are still the ones mounted (the repo declares the
+    /// mount, the server supplies host_path): the fallback must not change that.
+    #[tokio::test]
+    async fn test_repo_config_volumes_are_still_merged_with_the_server_host_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = test_slip_config(tmp.path().to_path_buf());
+        let mut app_cfg = test_app_config();
+        app_cfg.volumes = vec![deletion_record_volume()];
+        let mut apps = HashMap::new();
+        apps.insert("testapp".to_string(), app_cfg);
+        let apps: RwLock<HashMap<String, AppConfig>> = RwLock::new(apps);
+        let app_states: RwLock<HashMap<String, AppRuntimeState>> = RwLock::new(HashMap::new());
+        let deploys: DashMap<String, DeployContext> = DashMap::new();
+        let repo = b"[app]\nname = \"testapp\"\n\n[[volumes]]\nmount_path = \"/run/app/completed-deletions.jsonl\"\nread_only = true\n";
+        let docker = MockDocker::with_repo_config(repo.to_vec());
+        let caddy = MockCaddy::success();
+        let health = MockHealth::passing();
+        let mut ctx = test_deploy_ctx();
+
+        execute_deploy_inner(
+            make_shared(&config, &apps, &app_states, &deploys),
+            &docker,
+            &caddy,
+            &health,
+            &mut ctx,
+        )
+        .await;
+
+        assert_eq!(
+            deploys.get("testapp").unwrap().status,
+            DeployStatus::Completed
+        );
+        assert_eq!(
+            docker.recorded_app_volumes.lock().unwrap().clone(),
+            vec![vec![deletion_record_mount()]]
+        );
+    }
+
+    #[test]
+    fn test_deploy_volumes_falls_back_to_the_server_volumes_only_without_a_merged_config() {
+        let mut cfg = test_app_config();
+        assert!(deploy_volumes(&None, &cfg).is_empty());
+        cfg.volumes = vec![deletion_record_volume()];
+        let got = deploy_volumes(&None, &cfg);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (
+                got[0].host_path.clone(),
+                got[0].mount_path.clone(),
+                got[0].read_only
+            ),
+            deletion_record_mount()
+        );
     }
 
     /// Deploy with no repo config in the image: server config used (backwards compat).
