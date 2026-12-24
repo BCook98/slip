@@ -967,15 +967,39 @@ impl CaddyClient {
     }
 
     /// Create or update a single route at a specific slot `index` for an app.
+    ///
+    /// Also removes the other kind of route the slot may have had (see
+    /// [`CaddyClient::set_route_at_with`]).
     pub async fn set_route_at(
         &self,
         app_name: &str,
         index: usize,
         route: &Route,
     ) -> Result<(), CaddyError> {
+        self.set_route_at_with(app_name, index, route, true).await
+    }
+
+    /// Like [`CaddyClient::set_route_at`], with control over the stale-route cleanup.
+    ///
+    /// With `cleanup_stale = true`, a loopback route removes a `:443` hostname
+    /// route of the same slot, and a hostname route removes a loopback server of
+    /// the same slot, so a switch leaves nothing behind. Those deletes answer 404
+    /// when there is nothing to remove, and Caddy logs each 404 as an error.
+    /// The periodic reconcile tick passes `false`: it only re-applies the
+    /// current route. Deploy, startup and state changes keep `true`.
+    pub async fn set_route_at_with(
+        &self,
+        app_name: &str,
+        index: usize,
+        route: &Route,
+        cleanup_stale: bool,
+    ) -> Result<(), CaddyError> {
         if let Some(listen_addr) = route.listen {
             self.set_loopback_route(app_name, index, listen_addr, route.port)
                 .await?;
+            if !cleanup_stale {
+                return Ok(());
+            }
             // If this slot previously had a :443 hostname route, remove it so
             // switching domain -> listen leaves no stale route behind.
             let stale_id = format!("slip-{app_name}-{index}");
@@ -1005,6 +1029,9 @@ impl CaddyClient {
         } else {
             self.set_hostname_route(app_name, index, &route.hostname, route.port)
                 .await?;
+            if !cleanup_stale {
+                return Ok(());
+            }
             // If this slot previously had a loopback server, remove it so
             // switching listen -> domain leaves no stale listener behind.
             if let Err(e) = self.delete_loopback_server_if_exists(app_name, index).await {
@@ -4776,7 +4803,8 @@ mod tests {
             State(s): State<MockState>,
             Path(name): Path<String>,
         ) -> (StatusCode, axum::Json<Value>) {
-            let map = s.lock().await;
+            let mut map = s.lock().await;
+            record_stale(&mut map, &format!("GET /servers/{name}"));
             if let Some(v) = map.get(&format!("srv:{name}")) {
                 (StatusCode::OK, axum::Json(v.clone()))
             } else {
@@ -4853,6 +4881,7 @@ mod tests {
 
         async fn del_id(State(s): State<MockState>, Path(id): Path<String>) -> StatusCode {
             let mut map = s.lock().await;
+            record_stale(&mut map, &format!("DELETE /id/{id}"));
             if map.remove(&format!("route:{id}")).is_some() {
                 StatusCode::OK
             } else {
@@ -4879,6 +4908,123 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (port, state)
+    }
+
+    /// The requests that only look for a stale route of the other kind (kept apart from `__request_log__`).
+    fn record_stale(map: &mut HashMap<String, serde_json::Value>, entry: &str) {
+        let log = map.entry("__stale_log__".to_string()).or_insert(json!([]));
+        if let Some(arr) = log.as_array_mut() {
+            arr.push(json!(entry));
+        }
+    }
+
+    async fn stale_log(state: &MockState) -> Vec<String> {
+        state
+            .lock()
+            .await
+            .get("__stale_log__")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The logged requests that start with `prefix`. (A loopback route also reads its own server, so the
+    /// loopback checks look at the hostname-route DELETE only, and the hostname check at the loopback-server read only.)
+    async fn requests_starting_with(state: &MockState, prefix: &str) -> Vec<String> {
+        stale_log(state)
+            .await
+            .into_iter()
+            .filter(|r| r.starts_with(prefix))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stale_route_cleanup_is_asked_only_when_requested() {
+        let (port, state) = start_loopback_mock_caddy().await;
+        let client = CaddyClient::new(format!("http://127.0.0.1:{port}"));
+        let addr: SocketAddr = "127.0.0.1:14901".parse().unwrap();
+        let listen = Route::listen(addr, 3000);
+        let host = Route::hostname("app.example.com", 3000);
+
+        // A loopback route with the cleanup off (a reconcile tick): the route is applied, no DELETE of a hostname route.
+        client
+            .set_route_at_with("web", 0, &listen, false)
+            .await
+            .unwrap();
+        client
+            .set_route_at_with("web", 0, &listen, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            requests_starting_with(&state, "DELETE /id/").await,
+            Vec::<String>::new()
+        );
+        assert!(state.lock().await.contains_key("srv:slip-listen-web-0"));
+
+        // With the cleanup on (deploy, startup, state changes: `set_route_at` and `set_routes`): exactly one DELETE per call.
+        client.set_route_at("web", 0, &listen).await.unwrap();
+        client
+            .set_routes("web", std::slice::from_ref(&listen))
+            .await
+            .unwrap();
+        assert_eq!(
+            requests_starting_with(&state, "DELETE /id/").await,
+            vec!["DELETE /id/slip-web-0".to_string(); 2]
+        );
+
+        // A hostname route with the cleanup off: no look for a loopback server of the slot; on: one.
+        state.lock().await.remove("__stale_log__");
+        client
+            .set_route_at_with("site", 0, &host, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            requests_starting_with(&state, "GET /servers/slip-listen-site-0").await,
+            Vec::<String>::new()
+        );
+        client.set_route_at("site", 0, &host).await.unwrap();
+        assert_eq!(
+            requests_starting_with(&state, "GET /servers/slip-listen-site-0").await,
+            vec!["GET /servers/slip-listen-site-0".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_a_slot_from_a_hostname_to_a_listener_still_removes_the_hostname_route() {
+        let (port, state) = start_loopback_mock_caddy().await;
+        let client = CaddyClient::new(format!("http://127.0.0.1:{port}"));
+        let addr: SocketAddr = "127.0.0.1:14902".parse().unwrap();
+        client
+            .set_routes("sw", &[Route::hostname("sw.example.com", 3000)])
+            .await
+            .unwrap();
+        assert!(state.lock().await.contains_key("route:slip-sw-0"));
+        // The deploy path (cleanup on) removes the old hostname route.
+        client
+            .set_routes("sw", &[Route::listen(addr, 3000)])
+            .await
+            .unwrap();
+        assert!(
+            !state.lock().await.contains_key("route:slip-sw-0"),
+            "the stale hostname route is gone"
+        );
+        // A tick (cleanup off) never removes anything: it only re-applies the current route.
+        client
+            .set_routes("sw", &[Route::hostname("sw.example.com", 3000)])
+            .await
+            .unwrap();
+        client
+            .set_route_at_with("sw", 0, &Route::listen(addr, 3000), false)
+            .await
+            .unwrap();
+        assert!(
+            state.lock().await.contains_key("route:slip-sw-0"),
+            "a tick leaves the other kind alone"
+        );
     }
 
     #[tokio::test]

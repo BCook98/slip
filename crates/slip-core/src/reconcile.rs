@@ -337,7 +337,9 @@ pub async fn reconcile_tick(
     }
 
     // ── 2. Re-apply app routes with retry + collect-and-continue ────────────
-    let summary = reconcile_app_routes(&ctx.caddy, &ctx.app_states, &ctx.apps, backoff).await;
+    // The tick only re-applies each current route: the stale-route cleanup ran at startup and runs on every deploy.
+    let summary =
+        reconcile_app_routes_with(&ctx.caddy, &ctx.app_states, &ctx.apps, backoff, false).await;
 
     // ── 3. Re-apply per-app TLS policies (SLIP-104 Phase 3) ─────────────────
     reconcile_app_tls(&ctx.caddy, &ctx.app_states, &ctx.apps, ctx).await;
@@ -438,11 +440,30 @@ pub(crate) fn collect_running_app_routes(
         .collect()
 }
 
+/// Re-apply every running app's routes at startup: also removes the other kind
+/// of route a slot may have had (a stale `:443` hostname route or loopback
+/// server). The periodic tick uses [`reconcile_app_routes_with`] without that
+/// cleanup.
 pub async fn reconcile_app_routes(
     caddy: &CaddyClient,
     states: &HashMap<String, AppRuntimeState>,
     app_configs: &HashMap<String, AppConfig>,
     backoff: &ExponentialBuilder,
+) -> ReconcileSummary {
+    reconcile_app_routes_with(caddy, states, app_configs, backoff, true).await
+}
+
+/// [`reconcile_app_routes`] with control over the stale-route cleanup.
+///
+/// The cleanup deletes answer 404 when nothing is stale, and Caddy logs each
+/// 404 as an error, so a tick that repeats them for every loopback app every
+/// interval only makes noise. Ticks pass `cleanup_stale = false`.
+pub async fn reconcile_app_routes_with(
+    caddy: &CaddyClient,
+    states: &HashMap<String, AppRuntimeState>,
+    app_configs: &HashMap<String, AppConfig>,
+    backoff: &ExponentialBuilder,
+    cleanup_stale: bool,
 ) -> ReconcileSummary {
     let routes = collect_running_app_routes(states, app_configs);
 
@@ -471,7 +492,8 @@ pub async fn reconcile_app_routes(
             route_id = %route_id,
         );
 
-        match reconcile_route_with_retry(caddy, app_name, *idx, route, backoff).await {
+        match reconcile_route_with_retry(caddy, app_name, *idx, route, backoff, cleanup_stale).await
+        {
             Ok(()) => {
                 summary.routes_ok += 1;
             }
@@ -505,10 +527,15 @@ async fn reconcile_route_with_retry(
     index: usize,
     route: &Route,
     backoff: &ExponentialBuilder,
+    cleanup_stale: bool,
 ) -> Result<(), String> {
-    let result = (|| async { caddy.set_route_at(app_name, index, route).await })
-        .retry(*backoff)
-        .await;
+    let result = (|| async {
+        caddy
+            .set_route_at_with(app_name, index, route, cleanup_stale)
+            .await
+    })
+    .retry(*backoff)
+    .await;
     match result {
         Ok(()) => Ok(()),
         Err(e) => Err(format!("{e}")),
@@ -1032,12 +1059,51 @@ mod tests {
                 "/config/apps/tls/automation",
                 post(mock_post_tls_automation),
             )
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                log_request_path,
+            ))
             .with_state(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (port, state)
+    }
+
+    /// Records `"<METHOD> <path>"` of every request under `__paths__`, so a test can see
+    /// which requests a reconcile pass sent (a 404 on a stale-route delete leaves no other trace).
+    async fn log_request_path(
+        axum::extract::State(s): axum::extract::State<MockState>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let line = format!("{} {}", request.method(), request.uri().path());
+        {
+            let mut map = s.lock().await;
+            let log = map
+                .entry("__paths__".to_string())
+                .or_insert(serde_json::json!([]));
+            if let Some(items) = log.as_array_mut() {
+                items.push(serde_json::json!(line));
+            }
+        }
+        next.run(request).await
+    }
+
+    /// The requests the mock saw so far.
+    async fn seen_paths(state: &MockState) -> Vec<String> {
+        state
+            .lock()
+            .await
+            .get("__paths__")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Mock Caddy where `POST .../slip/routes` (the fallback path when PATCH
@@ -1173,6 +1239,76 @@ mod tests {
     }
 
     // ── Tests ────────────────────────────────────────────────────────────────
+
+    /// The stale-route cleanup of a slot (the other kind of route it may have had) is asked once at
+    /// startup and on deploys, never by the periodic tick: it only makes Caddy log a 404 per app per tick.
+    #[tokio::test]
+    async fn the_tick_skips_the_stale_route_cleanup_that_startup_does() {
+        let stale = "GET /config/apps/http/servers/slip-listen-test-app-0";
+        let (port, state) = start_mock_caddy().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let caddy = CaddyClient::new(format!("http://127.0.0.1:{port}"));
+        caddy.bootstrap().await.unwrap();
+        let mut apps = HashMap::new();
+        apps.insert("test-app".to_string(), app_config("test.example.com"));
+        let mut states = HashMap::new();
+        states.insert("test-app".to_string(), running_state(8080));
+        let backoff = default_backoff();
+
+        // Startup: the cleanup runs (reconcile_app_routes keeps it).
+        let summary = reconcile_app_routes(&caddy, &states, &apps, &backoff).await;
+        assert_eq!(summary.routes_failed, 0);
+        assert_eq!(
+            seen_paths(&state)
+                .await
+                .iter()
+                .filter(|p| *p == stale)
+                .count(),
+            1
+        );
+
+        // Ticks: the same routes are re-applied, and the cleanup is not asked again.
+        let ctx = ReconcileContext {
+            caddy: caddy.clone(),
+            app_states: states.clone(),
+            apps: apps.clone(),
+            preview: None,
+            caddy_tls: None,
+            deploy: None,
+            listen_addr: "127.0.0.1:7890".to_string(),
+            acme_email: None,
+            acme_ca: None,
+            services: None,
+        };
+        for _ in 0..3 {
+            let summary = reconcile_tick(&ctx, &backoff).await;
+            assert_eq!(summary.routes_failed, 0);
+        }
+        let paths = seen_paths(&state).await;
+        assert_eq!(
+            paths.iter().filter(|p| *p == stale).count(),
+            1,
+            "ticks asked again: {paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .filter(|p| p.starts_with("PATCH /id/slip-test-app-0"))
+                .count()
+                >= 4,
+            "the route itself is still re-applied on every tick: {paths:?}"
+        );
+        // And the explicit form without cleanup is silent too.
+        let _ = reconcile_app_routes_with(&caddy, &states, &apps, &backoff, false).await;
+        assert_eq!(
+            seen_paths(&state)
+                .await
+                .iter()
+                .filter(|p| *p == stale)
+                .count(),
+            1
+        );
+    }
 
     #[tokio::test]
     async fn reconcile_reapplies_routes_after_drift() {

@@ -68,7 +68,7 @@ pub use podman::PodmanBackend;
 pub use preview::{PersistedPreviewState, PreviewState};
 pub use reconcile::{
     ReconcileContext, ReconcileSummary, RouteFailure, default_backoff, reconcile_app_routes,
-    reconcile_loop, reconcile_tick, run_reconcile,
+    reconcile_app_routes_with, reconcile_loop, reconcile_tick, run_reconcile,
 };
 pub use registry::{
     RegistryCredSource, ResolvedRegistry, merged_registry_table, normalize_image_ref,
